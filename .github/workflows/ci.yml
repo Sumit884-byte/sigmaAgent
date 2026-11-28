@@ -73,7 +73,6 @@ jobs:
           pip install -r requirements.txt
           -r "context retrieval/requirements.txt"
           -r discord-bot/requirements.txt
-      - run: python tests/diagnose_fulltext.py  # temporary
       - run: python -m unittest discover -s tests -v
       # Run these even if the tests above fail, so one failure can't hide another
       - if: ${{ !cancelled() }}

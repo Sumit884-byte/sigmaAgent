@@ -162,6 +162,7 @@ class FalkorDbIndexIntegrationTests(unittest.TestCase):
             for _ in range(2):  # the second time is like a restart, when every index already exists
                 with patch.object(api, "_tenant_graphs", {}):
                     graph = api.tenant_graph(guild_id)
+            self.assertEqual(graph.name, f"{api.GRAPH_PREFIX}{guild_id}")  # not one left by another test
             self.addCleanup(graph.delete)
         graph.query("CREATE (:DocSection {heading: 'Billing', content: 'Refund rules', url: 'u', path: 'p'}), "
                     "(:Commit {message: 'Fix invoices', url: 'u'}), (:Issue {number: 1, title: 'Checkout bug', url: 'u'})")

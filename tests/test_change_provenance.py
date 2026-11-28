@@ -365,7 +365,10 @@ class FalkorDbProvenanceIntegrationTests(unittest.TestCase):
         developer_name = f"Person 4 {uuid.uuid4().hex[:6]}"
         source_message_id = str(500000000000000000 + uuid.uuid4().int % 300000000000000000)
         actor_id = str(800000000000000000 + uuid.uuid4().int % 100000000000000000)
-        api.tenant_graph = lambda _guild_id: graph
+        # Restored afterwards, so later tests don't use this graph
+        tenant_graph = patch.object(api, "tenant_graph", return_value=graph)
+        tenant_graph.start()
+        self.addCleanup(tenant_graph.stop)
         use_test_investigation_key(self)
         client = TestClient(api.app, headers=AUTH_HEADERS)
         try:
@@ -486,7 +489,10 @@ class FalkorDbDependencyPathIntegrationTests(unittest.TestCase):
             password=os.getenv("FALKORDB_PASSWORD") or None,
         ).select_graph(graph_name)
         guild_id = "123456789012345678"
-        api.tenant_graph = lambda _guild_id: graph
+        # Restored afterwards, so later tests don't use this graph
+        tenant_graph = patch.object(api, "tenant_graph", return_value=graph)
+        tenant_graph.start()
+        self.addCleanup(tenant_graph.stop)
         use_test_investigation_key(self)
         client = TestClient(api.app, headers=AUTH_HEADERS)
         try:
