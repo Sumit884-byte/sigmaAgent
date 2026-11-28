@@ -31,7 +31,12 @@ from continuous_sync import (
     prune_graph_garbage,
     verify_github_signature,
 )
+import extraction
 import knowledge
+import proposals
+import task_graph
+from proposals import SELF_REFERENCES, TaskChange
+from task_graph import DEPENDENCIES_QUERY, TASKS_QUERY, LongestChains, TaskGraph
 from github_analysis import (
     GitHubNotFound,
     GitHubUnavailable,
@@ -82,7 +87,8 @@ db = _LazyDBProxy()
 # Each Discord server gets its own FalkorDB graph, so its tasks, people and chat history never mix
 # with another server's, and graph algorithms (PageRank, WCC) only ever see one team's work
 GRAPH_PREFIX = os.getenv("FALKORDB_GRAPH_PREFIX", "Sigma_")
-TENANT_INDEXES = (("Task", "id"), ("Developer", "name"), ("TaskChange", "id"), ("DiscordMessage", "id"))
+TENANT_INDEXES = (("Task", "id"), ("Developer", "name"), ("TaskChange", "id"), ("DiscordMessage", "id"),
+                  ("ChangeProposal", "id"), ("ChangeProposal", "message_id"))
 _tenant_graphs = {}
 
 
@@ -334,6 +340,23 @@ async def knowledge_sync_run_now(request: Request):
     return await background_syncer.sync_now()
 
 
+@app.get("/health")
+def health():
+    """The process is up. Reveals nothing about configuration, so it needs no key."""
+    return {"status": "ok", "service": "sigma-agent"}
+
+
+@app.get("/ready")
+def ready():
+    """The process can reach FalkorDB."""
+    try:
+        get_db().connection.ping()
+    except Exception:
+        log.warning("Readiness check could not reach FalkorDB")
+        raise HTTPException(status_code=503, detail="Database unavailable") from None
+    return {"status": "ready"}
+
+
 class DiscordStreamMessageRequest(BaseModel):
     guild_id: str | None = None
     guild_name: str | None = None
@@ -466,6 +489,7 @@ class SourceItem(BaseModel):
 class InvestigateResponse(BaseModel):
     answer: str
     sources: list[SourceItem] = []
+    proposal: dict[str, Any] | None = None  # set when changes are waiting for confirmation
     cypher_used: str | None = None
 
 
@@ -509,27 +533,14 @@ def _extract_sources_and_cypher(answer_text: str) -> tuple[list[dict[str, str]],
     return sources, cypher_used
 
 
-def _format_investigate_response(answer: str) -> dict[str, Any]:
+def _format_investigate_response(answer: str, proposal: dict[str, Any] | None = None) -> dict[str, Any]:
     sources, cypher_used = _extract_sources_and_cypher(answer)
     return {
         "answer": answer,
         "sources": sources,
         "cypher_used": cypher_used,
+        "proposal": proposal,
     }
-
-
-class TaskChange(BaseModel):
-    # create | assign | unassign | block | unblock | set_status | rename | delete
-    # | join_team | leave_team | link_github
-    action: str
-    task_id: str | None = None  # existing task ID; leave empty for create
-    title: str | None = None  # for create / rename
-    developer: str | None = None  # for create / assign
-    blocked_by: str | None = None  # ID of the blocking task, for create / block / unblock
-    status: str | None = None  # todo | in_progress | done, for set_status
-    inferred: bool | None = None  # block only: dependency guessed from the kind of work, not stated
-    team: str | None = None  # for join_team / leave_team
-    github_login: str | None = None  # for link_github
 
 
 class AgentReply(BaseModel):
@@ -543,12 +554,14 @@ CAPABILITIES = [
     ("Tasks and dependencies", [
         ("what is blocked?", "blocked tasks and what they wait on"),
         ("what is Person 2 working on?", "someone's tasks and who waits on them"),
-        ("Priya will do the frontend", "plain-language updates create, assign, block, finish, rename or delete tasks"),
+        ("Priya will do the frontend", "plain-language task changes; you confirm before they apply"),
+        ("estimate T2 3 days", "set working days left"),
         ("why is T2 assigned to Priya?", "who made a change, when, with a link to their message"),
     ]),
     ("Graph analysis (instant, shows the Cypher)", [
         ("explain T5", "dependency chain with owners and who assigned them"),
-        ("impact Backend", "everything that slips if a task slips"),
+        ("impact Backend", "open tasks a delay could affect"),
+        ("critical path", "longest open chain; days if all open tasks have estimates"),
         ("bottlenecks", "tasks and people others wait on most (PageRank)"),
     ]),
     ("Who knows what", [
@@ -601,50 +614,13 @@ def _all_tasks(guild_id):
     return result.result_set
 
 
-# Graph analysis runs inside FalkorDB on this server's graph: multi-hop traversals for
-# upstream/downstream work and the critical path, PageRank for bottlenecks, WCC for workstreams.
+# PageRank (bottlenecks) and WCC (workstreams) run inside FalkorDB on this server's graph. Critical
+# path and upstream/downstream work are computed in task_graph.py from plain task and dependency rows.
 # BLOCKED_BY points from a task to the task it waits on, so PageRank flows to the work others need.
-TASK_OVERVIEW_QUERY = """
-MATCH (t:Task)
-OPTIONAL MATCH (d:Developer)-[:ASSIGNED_TO]->(t)
-WITH t, collect(DISTINCT d.name) AS owners
-OPTIONAL MATCH (t)-[r:BLOCKED_BY]->(b:Task)
-WITH t, owners, collect(DISTINCT [b.id, r.inferred]) AS deps
-OPTIONAL MATCH chain = (t)-[:BLOCKED_BY*1..20]->(up:Task)
-WITH t, owners, deps, collect(DISTINCT up.id) AS upstream, collect([n IN nodes(chain) | n.id]) AS chains
-OPTIONAL MATCH (down:Task)-[:BLOCKED_BY*1..20]->(t)
-WHERE coalesce(down.status, 'todo') <> 'done'
-RETURN t.id, t.title, coalesce(t.status, 'todo'), owners, deps, upstream, collect(DISTINCT down.id), chains
-ORDER BY t.id
-""".strip()
-
-CRITICAL_PATH_QUERY = """
-MATCH p = (:Task)-[:BLOCKED_BY*1..20]->(:Task)
-WHERE all(n IN nodes(p) WHERE coalesce(n.status, 'todo') <> 'done')
-WITH [n IN nodes(p) | n.id] AS chain, length(p) AS hops
-RETURN chain, hops
-ORDER BY hops DESC
-LIMIT 1
-""".strip()
-
-BOTTLENECK_QUERY = """
+PAGERANK_QUERY = """
 CALL algo.pageRank('Task', 'BLOCKED_BY') YIELD node, score
-WITH node, score WHERE coalesce(node.status, 'todo') <> 'done'
-OPTIONAL MATCH (d:Developer)-[:ASSIGNED_TO]->(node)
-OPTIONAL MATCH (waiting:Task)-[:BLOCKED_BY*1..20]->(node)
-WHERE coalesce(waiting.status, 'todo') <> 'done'
-WITH node, score, collect(DISTINCT d.name) AS owners, count(DISTINCT waiting) AS waiting_count
-RETURN node.id, node.title, owners, score, waiting_count
-ORDER BY score DESC
-""".strip()
-
-IMPACT_QUERY = """
-MATCH p = (down:Task)-[:BLOCKED_BY*1..20]->(:Task {id: $task_id})
-WHERE coalesce(down.status, 'todo') <> 'done'
-OPTIONAL MATCH (d:Developer)-[:ASSIGNED_TO]->(down)
-WITH down, min(length(p)) AS hops, collect(DISTINCT d.name) AS owners
-RETURN down.id, down.title, hops, owners
-ORDER BY hops, down.id
+RETURN node.id, score
+ORDER BY score DESC, node.id
 """.strip()
 
 WORKSTREAMS_QUERY = """
@@ -653,12 +629,15 @@ RETURN componentId, collect(node.id)
 """.strip()
 
 
-def _bottlenecks(graph):
+def _bottlenecks(graph, plan=None):
     """Open tasks ranked by PageRank, plus each owner's share of the work they hold up."""
-    tasks = [
-        {"id": row[0], "title": row[1], "owners": row[2], "score": row[3], "waiting": row[4]}
-        for row in graph.ro_query(BOTTLENECK_QUERY).result_set
-    ]
+    plan = plan or TaskGraph.load(graph)
+    tasks = []
+    for task_id, score in graph.ro_query(PAGERANK_QUERY).result_set:
+        task = plan.tasks.get(task_id)
+        if task and task.is_open:
+            tasks.append({"id": task_id, "title": task.title, "owners": task.owners, "score": score,
+                          "waiting": len(plan.open_dependents(task_id))})
     people = {}
     for task in tasks:
         for owner in task["owners"]:
@@ -670,77 +649,157 @@ def _bottlenecks(graph):
     return tasks, ranked_people
 
 
-def _dependency_report(guild_id):
-    """Describe each task's owners, dependencies, impact, bottlenecks and critical path, for Gemini."""
-    graph = tenant_graph(guild_id)
-    rows = graph.ro_query(TASK_OVERVIEW_QUERY).result_set
-    if not rows:
-        return "(no tasks for this server)"
+def _days(days):
+    return f"{days:g} working day{'' if days == 1 else 's'}"
 
-    tasks = {
-        row[0]: {"title": row[1], "status": row[2], "owners": row[3],
-                 "deps": {dep_id: bool(inferred) for dep_id, inferred in row[4] if dep_id},
-                 "upstream": row[5], "downstream": row[6],
-                 # Longest blocker chain from this task to its root; ties go to the lowest IDs
-                 "path": max(sorted(chain for chain in row[7] if chain), key=len, default=[row[0]])}
-        for row in rows
-    }
+
+# Long lists in the Gemini prompt are cut here, so a large backlog can't fill it with repeated IDs
+REPORT_LIST_LIMIT = 20
+# Only the tasks that matter for the message are described in full
+REPORT_TASK_LIMIT = 40
+REPORT_TASK_CHARS = 60_000
+
+
+def _shortened(items, separator=", "):
+    shown = separator.join(items[:REPORT_LIST_LIMIT])
+    hidden = len(items) - REPORT_LIST_LIMIT
+    return f"{shown} (+{hidden} more not shown)" if hidden > 0 else shown
+
+
+def _critical_path_text(plan):
+    """The critical path in days, or an explicit statement of why there's no time estimate."""
+    critical = plan.critical_path()
+    if critical.loop:
+        return ("Critical path: can't be calculated, because these unfinished tasks wait on each other: "
+                + _shortened(critical.loop, " ← ") + ". Remove one of those dependencies to fix it.")
+    if not critical.chain:
+        return "Critical path: none, because there is no unfinished work."
+
+    def step(task_id):
+        task = plan.tasks[task_id]
+        estimate = f", {_days(task.duration_days)} left" if task.duration_days is not None else ""
+        title = task.title[:proposals.MAX_TITLE_LENGTH]
+        return f"{task_id} {title} ({task.status}{estimate}) [{_shortened(task.owners) or 'unassigned'}]"
+
+    path = _shortened([step(task_id) for task_id in critical.chain], " ← ")
+    if critical.days is not None:
+        return (f"Critical path ({_days(critical.days)} of estimated work left): {path}. "
+                "This assumes independent tasks run in parallel with enough people for each; "
+                "it is not a calendar date.")
+    open_count = sum(task.is_open for task in plan.tasks.values())
+    chain = (f"Longest chain of unfinished work (by number of tasks, not time): {path}."
+             if len(critical.chain) > 1 else "No unfinished task is waiting on another.")
+    return (f"{chain} There is no time estimate: {len(critical.unestimated)} of {open_count} unfinished "
+            f"task(s) have no estimate ({_shortened(critical.unestimated)}).")
+
+
+def _backlog_overview(plan, shown):
+    """Counts covering every task, for when only some are described in full."""
+    groups = {"in progress": [], "ready to start": [], "waiting on other work": [], "unassigned": []}
+    for task_id, task in plan.tasks.items():
+        if not task.is_open:
+            continue
+        if not task.owners:
+            groups["unassigned"].append(task_id)
+        if any(plan.tasks[b].is_open for b in plan.blockers[task_id]):
+            groups["waiting on other work"].append(task_id)
+        elif task.status == "in_progress":
+            groups["in progress"].append(task_id)
+        else:
+            groups["ready to start"].append(task_id)
+    open_count = sum(task.is_open for task in plan.tasks.values())
+    return "\n".join(
+        [f"PARTIAL LIST: only {shown} of {len(plan.tasks)} tasks, chosen for this message, are described below. "
+         "The others exist too.",
+         f"Whole backlog: {open_count} unfinished, {len(plan.tasks) - open_count} finished."]
+        + [f"All unfinished tasks that are {name} ({len(ids)}): {_shortened(ids) or 'none'}"
+           for name, ids in groups.items()])
+
+
+def _dependency_report(guild_id, text="", background=""):
+    """Describe the tasks relevant to `text`, with bottlenecks and the critical path, for Gemini."""
+    graph = tenant_graph(guild_id)
+    plan = TaskGraph.load(graph)
+    if not plan.tasks:
+        return "(no tasks for this server)"
+    chains = LongestChains(plan.blockers)
 
     def label(task_id):
-        task = tasks.get(task_id, {"title": "?", "status": "?"})
-        return f"{task_id} {task['title']} ({task['status']})"
+        task = plan.tasks[task_id]
+        return f"{task_id} {task.title[:proposals.MAX_TITLE_LENGTH]} ({task.status})"
 
     def owners(task_id):
-        return ", ".join(tasks[task_id]["owners"]) or "unassigned" if task_id in tasks else "unknown"
+        return _shortened(plan.tasks[task_id].owners) or "unassigned"
 
-    lines = []
-    for task_id, task in tasks.items():
-        deps = [f"{label(d)}{' [inferred]' if inferred else ''}" for d, inferred in task["deps"].items()]
-        open_deps = [d for d in task["deps"] if tasks.get(d, {}).get("status") != "done"]
-        if task["status"] == "done":
+    def with_owners(task_ids):
+        return [f"{task_id} ({owners(task_id)})" for task_id in task_ids]
+
+    lines, size = [], 0
+    for task_id in plan.relevant(text, REPORT_TASK_LIMIT, background):
+        task = plan.tasks[task_id]
+        deps = [f"{label(d)}{' [inferred]' if (task_id, d) in plan.inferred else ''}"
+                for d in plan.blockers[task_id]]
+        open_deps = [d for d in plan.blockers[task_id] if plan.tasks[d].is_open]
+        if not task.is_open:
             readiness = "finished"
         elif open_deps:
-            readiness = "waiting on " + ", ".join(open_deps)
+            readiness = "waiting on " + _shortened(open_deps)
         else:
             readiness = "ready to work on now"
-        lines.append(
-            f"- {task_id}: {task['title']} | owner: {owners(task_id)} | status: {task['status']}\n"
-            f"    depends on: {'; '.join(deps) or 'nothing'}\n"
-            f"    dependency path: {' ← '.join(f'{node} ({owners(node)})' for node in task['path'])}\n"
-            f"    everything upstream: {', '.join(sorted(task['upstream'])) or 'nothing'}\n"
-            f"    if this slips, it also delays: "
-            f"{', '.join(f'{d} ({owners(d)})' for d in sorted(task['downstream'])) or 'nothing'}\n"
+        path = _shortened(with_owners(chains.chain(task_id)), " ← ") or "undefined (dependency loop)"
+        upstream = sorted(task_graph.reachable(plan.blockers, task_id))
+        downstream = sorted(plan.open_dependents(task_id))
+        estimate = _days(task.duration_days) if task.duration_days is not None else "none"
+        block = (
+            f"- {task_id}: {task.title[:proposals.MAX_TITLE_LENGTH]} | owner: {owners(task_id)} | status: {task.status}"
+            f" | estimated work left: {estimate if task.is_open else 'finished'}\n"
+            f"    depends on: {_shortened(deps, '; ') or 'nothing'}\n"
+            f"    dependency path: {path}\n"
+            f"    everything upstream: {_shortened(upstream) or 'nothing'}\n"
+            f"    if this slips, it could also delay: {_shortened(with_owners(downstream)) or 'nothing'}\n"
             f"    {readiness}"
         )
+        size += len(block)
+        if size > REPORT_TASK_CHARS:
+            break
+        lines.append(block)
+    if len(lines) < len(plan.tasks):
+        lines.insert(0, _backlog_overview(plan, len(lines)))
 
-    critical = graph.ro_query(CRITICAL_PATH_QUERY).result_set
-    if critical:
-        lines.append("Critical path (longest chain of unfinished work): "
-                     + " ← ".join(f"{label(t)} [{owners(t)}]" for t in critical[0][0]))
+    lines.append(_critical_path_text(plan))
 
-    ranked_tasks, ranked_people = _bottlenecks(graph)
+    ranked_tasks, ranked_people = _bottlenecks(graph, plan)
     holding_up = [t for t in ranked_tasks if t["waiting"]]
     if holding_up:
         lines.append("Bottleneck tasks (PageRank over dependencies; open tasks waiting on each): " + "; ".join(
-            f"{t['id']} {t['title']} [{', '.join(t['owners']) or 'unassigned'}] holds up {t['waiting']}"
+            f"{t['id']} {t['title'][:proposals.MAX_TITLE_LENGTH]} [{_shortened(t['owners']) or 'unassigned'}] "
+            f"holds up {t['waiting']}"
             for t in holding_up[:5]))
         lines.append("Bottleneck people (open tasks waiting on their work): " + "; ".join(
-            f"{name} holds up {p['waiting']} via {', '.join(p['tasks'])}"
-            for name, p in ranked_people if p["waiting"]))
+            f"{name} holds up {p['waiting']} via {_shortened(p['tasks'])}"
+            for name, p in ranked_people[:5] if p["waiting"]))
 
     streams = [sorted(ids) for _, ids in graph.ro_query(WORKSTREAMS_QUERY).result_set]
     if len(streams) > 1:
         lines.append("Independent workstreams (can run in parallel): "
-                     + " | ".join(", ".join(stream) for stream in sorted(streams)))
+                     + _shortened([_shortened(stream) for stream in sorted(streams)], " | "))
     return "\n".join(lines)
 
 
-def _cypher_block(query, params):
-    return f"```cypher\n{query}\n\n// parameters: {json.dumps(params, ensure_ascii=False)}\n```"
+def _cypher_block(query, *runs):
+    """The query exactly as executed, with one parameters line per run."""
+    parameters = "\n".join(f"// parameters: {json.dumps(params, ensure_ascii=False)}" for params in runs or ({},))
+    return f"```cypher\n{query}\n\n{parameters}\n```"
+
+
+def _plan_queries(method):
+    """The queries behind a TaskGraph answer, and what was computed from their rows."""
+    return (f"Graph queries used ({method} over these rows):\n"
+            f"{_cypher_block(TASKS_QUERY)}\n{_cypher_block(DEPENDENCIES_QUERY)}")
 
 
 def _impact_answer(question, guild_id):
-    """`impact <task>`: everything that slips if this task slips, straight from a multi-hop query."""
+    """`impact <task>`: every open task that depends on this one, directly or not."""
     match = re.match(r"^\s*impact\b\s*(.*)$", question, flags=re.IGNORECASE | re.DOTALL)
     if not match:
         return None
@@ -748,21 +807,40 @@ def _impact_answer(question, guild_id):
     if not ref:
         return "Usage: `@sigmaagent impact T3` (or a task title)."
     task_id = _resolve_task(guild_id, ref)
-    if not task_id:
+    plan = TaskGraph.load(tenant_graph(guild_id)) if task_id else None
+    if not plan or task_id not in plan.tasks:
         return f"I couldn't find a task matching **{ref}** in this server's graph."
-    graph = tenant_graph(guild_id)
-    title = graph.ro_query("MATCH (t:Task {id: $id}) RETURN t.title", {"id": task_id}).result_set[0][0]
-    params = {"task_id": task_id}
-    rows = graph.ro_query(IMPACT_QUERY, params).result_set
-    if not rows:
+    title = plan.tasks[task_id].title
+    affected = sorted(plan.open_dependents(task_id).items(), key=lambda item: (item[1], item[0]))
+    if not affected:
         answer = f"Nothing unfinished depends on **{task_id}: {title}**, so a delay there doesn't hold anyone else up."
     else:
-        people = sorted({owner for row in rows for owner in row[3]})
-        answer = (f"If **{task_id}: {title}** slips, {len(rows)} open task(s) slip with it"
+        people = sorted({owner for t, _ in affected for owner in plan.tasks[t].owners})
+        answer = (f"If **{task_id}: {title}** slips, it could delay {len(affected)} open task(s)"
                   + (f", affecting **{', '.join(people)}**" if people else "") + ":\n"
-                  + "\n".join(f"- **{row[0]}: {row[1]}** ({', '.join(row[3]) or 'unassigned'}), "
-                               f"{'directly' if row[2] == 1 else f'{row[2]} steps away'}" for row in rows))
-    return f"{answer}\n\nGraph query used:\n{_cypher_block(IMPACT_QUERY, params)}"
+                  + "\n".join(f"- **{t}: {plan.tasks[t].title}** ({', '.join(plan.tasks[t].owners) or 'unassigned'}), "
+                              f"{'directly' if hops == 1 else f'{hops} steps away'}" for t, hops in affected))
+    return f"{answer}\n\n{_plan_queries(f'breadth-first search from {task_id}')}"
+
+
+CRITICAL_PATH_RE = re.compile(
+    r"^\s*(?:(?:what(?:'s|\s+is)|show(?:\s+me)?)\s+)?(?:(?:the|our)\s+)?critical\s+path\s*[?.!]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _critical_path_answer(question, guild_id):
+    """`critical path`: the longest chain of unfinished work, in days once every open task is estimated."""
+    if not CRITICAL_PATH_RE.match(question):
+        return None
+    plan = TaskGraph.load(tenant_graph(guild_id))
+    if not plan.tasks:
+        return "There are no tasks tracked in this server's graph yet."
+    answer = _critical_path_text(plan)
+    unestimated = plan.critical_path().unestimated
+    if unestimated:
+        answer += f"\nAdd estimates with `@sigmaagent estimate {unestimated[0]} 3 days` (working days left)."
+    return f"{answer}\n\n{_plan_queries('longest chain in topological order')}"
 
 
 def _bottleneck_answer(question, guild_id):
@@ -780,7 +858,8 @@ def _bottleneck_answer(question, guild_id):
     if people:
         lines.append("People others are waiting on: " + ", ".join(
             f"**{name}** ({p['waiting']} task(s) via {', '.join(p['tasks'])})" for name, p in people))
-    return "\n".join(lines) + f"\n\nGraph query used:\n{_cypher_block(BOTTLENECK_QUERY, {})}"
+    return ("\n".join(lines) + f"\n\n{_plan_queries('waiting tasks counted with breadth-first search')}"
+            f"\n{_cypher_block(PAGERANK_QUERY)}")
 
 
 EXPERTS_OVERVIEW_RE = re.compile(r"^\s*(?:experts|who\s+knows\s+what)\s*[?.!]*\s*$", re.IGNORECASE)
@@ -826,16 +905,6 @@ def _evidence_line(item):
     return f"[{text}]({item['url']})" if item["url"] else text
 
 
-EXPERTISE_EVIDENCE_QUERY = """
-MATCH (d:Developer)
-OPTIONAL MATCH (d)-[:ASSIGNED_TO]->(t:Task)
-OPTIONAL MATCH (d)-[:SAME_AS]->(gh:GitHubUser)-[:AUTHORED]->(c:Commit)-[:TOUCHES]->(f:File)
-OPTIONAL MATCH (gh)-[:OPENED|ASSIGNED]->(i:Issue)
-OPTIONAL MATCH (sec:DocSection)-[:MENTIONS]->(d)
-RETURN d.name, count(DISTINCT c) AS commits, count(DISTINCT i) AS issues, count(DISTINCT sec) AS docs
-""".strip()
-
-
 def _expertise_answer(question, guild_id, discord, *, read_only=False):
     """`who knows about X`: people ranked by graph evidence, each with linked proof."""
     if EXPERTS_OVERVIEW_RE.match(question):
@@ -856,7 +925,9 @@ def _expertise_answer(question, guild_id, discord, *, read_only=False):
     topic = re.sub(r"(?i)^(?:the|a|an|our|my|this|that)\s+", "", match.group("topic").strip("\"'`*_ "))
     if not topic or not knowledge.search_terms(topic):
         return "Usage: `@sigmaagent who knows about billing?`"
-    ranked = knowledge.expertise(tenant_graph(guild_id), topic, exclude=[discord.get("bot_name") or "sigmaagent"])
+    runs = []
+    ranked = knowledge.expertise(tenant_graph(guild_id), topic,
+                                 exclude=[discord.get("bot_name") or "sigmaagent"], runs=runs)
     if not ranked:
         return (f"I couldn't find anyone linked to **{topic}** in this server's tasks, teams, commits, issues, "
                 "docs or chat. If the code lives on GitHub, run `sync github owner/repo` first.")
@@ -866,8 +937,9 @@ def _expertise_answer(question, guild_id, discord, *, read_only=False):
         more = len(person["evidence"]) - 3
         lines.append(f"{rank}. **{person['person']}** (score {person['score']:g}): {evidence}"
                      + (f"; +{more} more" if more > 0 else ""))
-    params = {"topic": topic}
-    return "\n".join(lines) + f"\n\nEvidence paths searched: {EVIDENCE_PATHS}\n\nGraph query used:\n{_cypher_block(EXPERTISE_EVIDENCE_QUERY, params)}"
+    return ("\n".join(lines) + f"\n\nEvidence paths searched: {EVIDENCE_PATHS}"
+            f"\n\nScoring: {knowledge.SCORING_RULES}"
+            f"\n\nGraph query used (run once per search term):\n{_cypher_block(knowledge.EVIDENCE_QUERY, *runs)}")
 
 
 def _teams_answer(question, guild_id):
@@ -1005,20 +1077,11 @@ def _explain_dependency_path(question, guild_id, tasks):
     for blocked_id, blocker_id in result:
         dependencies.setdefault(str(blocked_id), []).append(str(blocker_id))
     task_by_id = {str(row[0]): row for row in task_rows}
-    chain_cache = {}
-
-    def longest_path(current_id, visiting=frozenset()):
-        if current_id in visiting:
-            return [current_id]
-        if current_id in chain_cache:
-            return chain_cache[current_id]
-        candidates = [longest_path(blocker_id, visiting | {current_id})
-                      for blocker_id in dependencies.get(current_id, ()) if blocker_id in task_by_id]
-        path = [current_id] + max(candidates, key=len, default=[])
-        chain_cache[current_id] = path
-        return path
-
-    ids = longest_path(task_id)
+    chains = LongestChains({
+        item: [blocker for blocker in dependencies.get(item, ()) if blocker in task_by_id] for item in task_by_id
+    })
+    in_loop = task_id not in chains.totals
+    ids = chains.chain(task_id) or [task_id]
     chain = [task_by_id[item] for item in ids if item in task_by_id]
     chain_text = " ← ".join(
         f"{row[0]}: {row[1]} ({', '.join(row[2]) or 'unassigned'}; {row[4] or 'todo'})"
@@ -1048,7 +1111,10 @@ def _explain_dependency_path(question, guild_id, tasks):
         f"Assignment source query:\n```cypher\n{TASK_ASSIGNMENT_SOURCES_QUERY}\n\n"
         f"// parameters: {json.dumps(source_params, ensure_ascii=False)}\n```"
     )
-    if len(chain) <= 1:
+    if in_loop:
+        answer = (f"**{task_id}: {task[1]}** has no defined blocker chain, because it is in or waits on a "
+                  "dependency loop. Remove a dependency in the loop to fix it.")
+    elif len(chain) <= 1:
         answer = f"**{task_id}: {task[1]}** has no recorded blocker chain."
     else:
         answer = f"Dependency path: {chain_text}"
@@ -1450,7 +1516,6 @@ def _create_lock(guild_id):
 
 
 # "assign T3 to me": the sender, not a new developer called "Me"
-SELF_REFERENCES = {"me", "myself", "i", "i'll", "im", "i'm"}
 
 
 def _apply_change(guild_id, change, author, provenance, *, index=0, path=""):
@@ -1480,6 +1545,8 @@ def _apply_change(guild_id, change, author, provenance, *, index=0, path=""):
     if action == "create":
         if not change.title:
             raise ValueError("a new task needs a title")
+        if change.duration_days is not None:
+            task_graph.parse_duration(change.duration_days)  # reject a bad estimate before creating anything
         with _create_lock(guild_id):
             params.update(id=_next_task_id(guild_id), title=change.title.strip())
             result = f"Created **{params['id']}: {params['title']}**"
@@ -1497,6 +1564,11 @@ def _apply_change(guild_id, change, author, provenance, *, index=0, path=""):
             result += "; " + _apply_change(
                 guild_id, TaskChange(action="block", task_id=task_id, blocked_by=blocked_by),
                 author, provenance, index=index, path=f"{path}/block",
+            )
+        if change.duration_days is not None:
+            result += "; " + _apply_change(
+                guild_id, TaskChange(action="set_duration", task_id=task_id, duration_days=change.duration_days),
+                author, provenance, index=index, path=f"{path}/duration",
             )
         return result
 
@@ -1551,11 +1623,10 @@ def _apply_change(guild_id, change, author, provenance, *, index=0, path=""):
         if not blocked_by or blocked_by == task_id or not _task_exists(guild_id, blocked_by):
             raise ValueError(f"blocking task {blocked_by or '(none given)'} doesn't exist in this server")
         params.update(b=blocked_by, inferred=bool(change.inferred))
-        cycle = graph.query("""
-        MATCH (b:Task {id: $b, guild_id: $g})-[:BLOCKED_BY*1..]->(t:Task {id: $id, guild_id: $g})
-        RETURN count(*)
-        """, params).result_set[0][0]
-        if cycle:
+        blockers = {}
+        for waiting, blocker, _ in graph.query(DEPENDENCIES_QUERY).result_set:
+            blockers.setdefault(waiting, []).append(blocker)
+        if task_id in task_graph.reachable(blockers, blocked_by):
             raise ValueError(f"{blocked_by} already depends on {task_id}, so that would be a loop")
         summary = f"**{task_id}** now depends on **{blocked_by}**" + (" (inferred)" if params["inferred"] else "")
         params.update(_audit_event_params(
@@ -1609,6 +1680,18 @@ def _apply_change(guild_id, change, author, provenance, *, index=0, path=""):
         # Dependencies on a finished task are kept as history and simply count as satisfied
         return summary
 
+    if action == "set_duration":
+        params["duration_days"] = task_graph.parse_duration(change.duration_days)
+        summary = f"Estimated **{task_id}** at **{_days(params['duration_days'])}** left"
+        params.update(_audit_event_params(
+            guild_id, change, provenance, index=index, path=path, summary=summary,
+        ))
+        graph.query(
+            "MATCH (t:Task {id: $id, guild_id: $g}) SET t.duration_days = $duration_days, t.updated_by = $by\n"
+            "WITH t\n" + TASK_CHANGE_AUDIT_CLAUSE, params,
+        )
+        return summary
+
     if action == "rename":
         if not change.title:
             raise ValueError("no new title given")
@@ -1637,6 +1720,229 @@ def _apply_change(guild_id, change, author, provenance, *, index=0, path=""):
     raise ValueError(f"unknown action {action!r}")
 
 
+def _proposal_info(proposal):
+    """What the bot needs to show Confirm and Cancel buttons."""
+    return {"id": proposal.id, "actor_id": proposal.actor_id, "expires_at": proposal.expires_at}
+
+
+def _closed_proposal_text(proposal):
+    """Why a proposal can't be confirmed or cancelled any more."""
+    if proposal is None or proposal.is_expired(time.time()):
+        return "expired", "This proposal has expired, so nothing was changed. Please ask again."
+    return proposal.status, {
+        "applying": "These changes are being applied. If this doesn't update, check the tasks before asking again.",
+        "cancelled": "These changes were cancelled. Nothing was changed.",
+        "withdrawn": "The message was edited after these changes were proposed, so nothing was changed. Please ask again.",
+        "stale": f"Nothing was changed. {proposal.result}",
+    }.get(proposal.status, f"This was already confirmed:\n{proposal.result}")
+
+
+def _propose(guild_id, changes, author, provenance, kind, quotes=()):
+    """Save changes for their author to confirm. Returns the text to show and, if it can be confirmed, its details."""
+    if provenance is None:
+        return ("- Couldn't propose task changes: a valid Discord message, channel, and author are required "
+                "so the change can be traced to its source."), None
+    graph = tenant_graph(guild_id)
+    proposal = proposals.load(graph, guild_id, proposals.proposal_id(guild_id, kind, provenance))
+    if proposal is None:
+        prepared = proposals.prepare(
+            TaskGraph.load(graph), changes, author=author, next_id=_next_task_id(guild_id),
+            resolve=lambda ref, exact=False: _resolve_task(guild_id, ref, exact=exact),
+        )
+        skipped = [f"- Not included: {reason}." for reason in prepared.skipped]
+        if not prepared.changes:
+            return "\n".join(["Nothing to change:"] + skipped), None
+        minutes = proposals.LIFETIME_SECONDS[kind] // 60
+        limit = f"{minutes} minutes" if minutes < 120 else f"{minutes // 60} hours"
+        summary = "\n".join(
+            ["**Proposed changes (nothing has changed yet):**"]
+            + [f"- {line}" for line in prepared.lines] + skipped
+            + [f"From your message: {json.dumps(quote, ensure_ascii=False)}" for quote in dict.fromkeys(quotes)]
+            + [f"Only **{provenance['actor_name']}** can confirm or cancel, within {limit}."])
+        proposal = proposals.save(graph, guild_id, kind, prepared, summary, provenance)
+        if proposal is None:
+            return "The message was edited or deleted, so nothing was proposed.", None
+    if proposal.status != "pending" or proposal.is_expired(time.time()):
+        return _closed_proposal_text(proposal)[1], None
+    return proposal.summary, _proposal_info(proposal)
+
+
+def _apply_proposal(guild_id, proposal):
+    """Apply confirmed changes in order. Returns the final status and what happened to each change."""
+    lines, created, creates, applied, failed = [], {}, 0, 0, 0
+    for index, change in enumerate(proposal.changes):
+        ref = None
+        if change.action == "create":
+            ref, creates = f"{proposals.NEW_TASK}{creates}", creates + 1
+        try:
+            result = _apply_change(guild_id, proposals.with_created_ids(change, created), proposal.actor_name,
+                                   proposal.provenance, index=index)
+            if ref:
+                created[ref] = re.match(r"Created \*\*(T\d+):", result).group(1)
+        except ValueError as exc:
+            failed += 1
+            lines.append(f"- Couldn't apply {change.action.replace('_', ' ')}: {exc}.")
+        except Exception:
+            # The write may or may not have happened, and later changes may depend on it
+            log.exception("Confirmed change failed for proposal %s", proposal.id)
+            failed += 1
+            lines.append(f"- Stopped at {change.action.replace('_', ' ')} because of an internal error. "
+                         f"It and the {len(proposal.changes) - index - 1} change(s) after it may not have been applied; "
+                         "check the tasks before asking again.")
+            break
+        else:
+            applied += 1
+            lines.append(f"- {result}")
+    status = "applied" if not failed else "partial" if applied else "failed"
+    return status, "\n".join(lines)
+
+
+# Confirming two proposals at once must not let the second skip seeing the first one's changes
+_proposal_locks: dict[str, threading.Lock] = {}
+
+
+def _proposal_lock(guild_id):
+    with _create_locks_guard:
+        return _proposal_locks.setdefault(str(guild_id), threading.Lock())
+
+
+def _decide_proposal(guild_id, proposal_id, actor_id, approve):
+    """Confirm or cancel a proposal. Returns (status, text to show)."""
+    graph = tenant_graph(guild_id)
+    with _proposal_lock(guild_id):
+        claimed = proposals.claim(graph, guild_id, proposal_id, actor_id, "applying" if approve else "cancelled")
+        if claimed is None:
+            proposal = proposals.load(graph, guild_id, proposal_id)
+            if proposal and proposal.actor_id != str(actor_id):
+                return "forbidden", f"Only **{proposal.actor_name}** can confirm or cancel these changes."
+            return _closed_proposal_text(proposal)
+        if not approve:
+            return "cancelled", "Cancelled. Nothing was changed."
+        try:
+            stale = proposals.stale_reason(claimed.changes, claimed.snapshot, TaskGraph.load(graph))
+        except Exception:
+            # Nothing has been applied yet, so the same proposal can safely be confirmed again
+            proposals.finish(graph, guild_id, proposal_id, "pending")
+            raise
+        if stale:
+            reason = f"{stale}. Please ask again."
+            proposals.finish(graph, guild_id, proposal_id, "stale", reason)
+            return "stale", f"Nothing was changed. {reason}"
+        status, result = _apply_proposal(guild_id, claimed)
+        try:
+            proposals.finish(graph, guild_id, proposal_id, status, result)
+        except Exception:
+            # It stays "applying", which can't be claimed again, so the changes can't be applied twice
+            log.exception("Could not record the result of proposal %s", proposal_id)
+        return status, result
+
+
+class ProposalDecisionRequest(BaseModel):
+    guild_id: str
+    actor_id: str
+    approve: bool
+
+
+@app.post("/proposals/{proposal_id}/decision")
+def decide_proposal(proposal_id: str, req: ProposalDecisionRequest, request: Request):
+    """Confirm or cancel proposed changes. The bot passes the Discord user who clicked."""
+    _verify_internal_api_key(request)
+    if not (re.fullmatch(r"[0-9a-f]{32}", proposal_id) and re.fullmatch(r"[0-9]{17,20}", req.guild_id)
+            and re.fullmatch(r"[0-9]{17,20}", req.actor_id)):
+        raise HTTPException(status_code=400, detail="Invalid proposal, server or user ID")
+    status, answer = _decide_proposal(req.guild_id, proposal_id, req.actor_id, req.approve)
+    return {"status": status, "answer": answer}
+
+
+def _extraction_enabled():
+    return os.getenv("LLM_EXTRACTION_ENABLED", "").strip().lower() in ("true", "1", "yes")
+
+
+def _channel_allowed(channel_id):
+    raw = os.getenv("DISCORD_ALLOWED_CHANNEL_IDS", "").strip()
+    return raw == "*" or str(channel_id) in {item.strip() for item in raw.split(",") if item.strip()}
+
+
+# Busy channels shouldn't queue up model calls and starve people who asked the bot something
+_extraction_slots = threading.BoundedSemaphore(2)
+
+STORED_MESSAGE_QUERY = """
+MATCH (m:DiscordMessage {id: $message_id})-[:IN_CHANNEL]->(c:DiscordChannel {guild_id: $guild_id})
+MATCH (a:DiscordAuthor)-[:AUTHORED]->(m)
+WHERE coalesce(m.is_deleted, false) = false
+RETURN m.content, c.id, a.discord_id, a.discord_name, m.timestamp
+LIMIT 1
+""".strip()
+
+
+class SuggestChangesRequest(BaseModel):
+    guild_id: str
+    message_id: str
+
+
+@app.post("/discord/suggest-changes")
+def suggest_changes(req: SuggestChangesRequest, request: Request):
+    """Look for task updates in a stored message and propose them to its author. Never applies anything."""
+    _verify_internal_api_key(request)
+
+    def outcome(status, answer="", proposal=None):
+        return {"status": status, "answer": answer, "proposal": proposal}
+
+    if not _extraction_enabled():
+        return outcome("disabled")
+    if not re.fullmatch(r"[0-9]{17,20}", req.guild_id) or not re.fullmatch(r"[0-9]{17,20}", req.message_id):
+        raise HTTPException(status_code=400, detail="Invalid server or message ID")
+    graph = tenant_graph(req.guild_id)
+    rows = graph.ro_query(STORED_MESSAGE_QUERY, {"message_id": req.message_id, "guild_id": req.guild_id}).result_set
+    if not rows:
+        return outcome("not_found")
+    content, channel_id, author_id, author, timestamp = rows[0]
+    if not _channel_allowed(channel_id):
+        return outcome("channel_not_allowed")
+    provenance = _discord_provenance({
+        "guild_id": req.guild_id, "channel_id": channel_id, "message_id": req.message_id, "author_id": author_id,
+        "author_name": author, "timestamp": timestamp, "message_content": content,
+    }, req.guild_id, content)
+    if provenance is None or not extraction.worth_checking(content or ""):
+        return outcome("none")
+    existing = proposals.load(graph, req.guild_id,
+                              proposals.proposal_id(req.guild_id, proposals.EXTRACTED, provenance))
+    if existing:
+        return outcome("already_suggested")
+    gemini = _gemini_client()
+    if not gemini:
+        return outcome("unavailable")
+    if not _extraction_slots.acquire(blocking=False):
+        return outcome("busy")
+    try:
+        plan = TaskGraph.load(graph)
+        found = _extract_changes(gemini, content, provenance["actor_name"], plan)
+    except Exception as exc:
+        log.warning("Task update extraction failed: %s", type(exc).__name__)
+        return outcome("unavailable")
+    finally:
+        _extraction_slots.release()
+    if not found:
+        return outcome("none")
+    text, proposal = _propose(req.guild_id, extraction.as_task_changes(found), provenance["actor_name"], provenance,
+                              proposals.EXTRACTED, [change.quote for change in found])
+    return outcome("suggested", text, proposal) if proposal else outcome("none")
+
+
+def _extract_changes(gemini, content, author, plan):
+    """The model's suggestions for one message, minus any the message doesn't support."""
+    config = genai.types.GenerateContentConfig(
+        thinking_config=genai.types.ThinkingConfig(thinking_budget=0), temperature=0,
+        response_mime_type="application/json", response_schema=extraction.ExtractionReply,
+    )
+    # Suggestions are optional: give up rather than wait out a rate limit that questions also share
+    reply = _generate_with_fallback(gemini, extraction.build_prompt(content, author, plan), config,
+                                    wait_seconds=0).parsed
+    if reply is None:
+        raise ValueError("the model's reply could not be parsed")
+    return extraction.supported(reply.changes, content, author, plan)
+
+
 # Each model has its own free-tier quota, so when one is used up or overloaded we move to the next
 DEFAULT_GEMINI_MODELS = "gemini-3.5-flash,gemini-2.5-flash-lite,gemini-2.5-flash"
 # Stay under the bot's API timeout while waiting out per-minute limits
@@ -1647,9 +1953,9 @@ class GeminiUnavailable(Exception):
     pass
 
 
-def _generate_with_fallback(gemini, prompt, config):
+def _generate_with_fallback(gemini, prompt, config, wait_seconds=GEMINI_WAIT_BUDGET_SECONDS):
     models = [m.strip() for m in os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODELS).split(",") if m.strip()]
-    deadline = time.monotonic() + GEMINI_WAIT_BUDGET_SECONDS
+    deadline = time.monotonic() + wait_seconds
     for model in models:
         while True:
             try:
@@ -1670,23 +1976,16 @@ def _generate_with_fallback(gemini, prompt, config):
     raise GeminiUnavailable("all Gemini models are rate-limited or unavailable")
 
 
-def _answer_after_changes(gemini, question, guild_id, applied):
-    """Changes are applied after Gemini replies, so re-answer any question against the updated graph."""
-    prompt = (
-        "You are SigmaAgent, a project assistant in the team's Discord. These changes were just applied:\n"
-        + "\n".join(applied)
-        + f"\n\nUpdated task graph:\n{_dependency_report(guild_id)}\n\n"
-        f"Answer the question part of this message from the updated graph in 1-4 short sentences "
-        "(don't repeat the changes). Use **bold** for people and task names; no code blocks or backticks. "
-        f"If the message has no question, reply with exactly NONE.\n\nMessage: {question}"
-    )
-    config = genai.types.GenerateContentConfig(thinking_config=genai.types.ThinkingConfig(thinking_budget=0))
-    text = (_generate_with_fallback(gemini, prompt, config).text or "").strip()
-    return None if text.upper().startswith("NONE") else text
+TIMELINE_RULES = (
+    "Only give a total time if the 'Critical path' line gives one, include its assumptions, and never turn it into a date. "
+    "If tasks have no estimates, say there is no time estimate and that the longest chain counts tasks, not time. "
+    "Lists ending in 'more not shown' are incomplete, so say so and suggest 'impact T3' for every task a delay could affect. "
+)
 
 
 def _ask_gemini(gemini, question, guild_id, messages, author, tasks):
-    context = _dependency_report(guild_id)
+    recent = " ".join(m["content"][:500] for m in messages)
+    context = _dependency_report(guild_id, question, recent)
     change_context = _relevant_task_change_context(question, guild_id, tasks)
     knowledge_context = knowledge.knowledge_context(tenant_graph(guild_id), question)
     history = "\n".join(
@@ -1706,11 +2005,13 @@ def _ask_gemini(gemini, question, guild_id, messages, author, tasks):
         "If no matching source-backed change exists, say that the decision has no recorded source; do not guess. "
         "Reply in 1-4 short sentences or a few bullet points (up to about 8 when explaining dependencies). "
         "Use **bold** for people and task names. Never use code blocks, backticks or angle brackets.\n\n"
-        "You can also change tasks. Only do so when the message clearly asks for a change or states a new fact about "
+        "You can also propose task changes, which the author must confirm before anything is saved. Only do so when the message clearly asks for a change or states a new fact about "
         "the work (e.g. 'Priya is doing the frontend', 'T1 is done', 'T3 no longer waits on T2'); never for a plain question. "
-        "Put each change in `changes` using existing task IDs: create (title, optional developer, optional blocked_by), "
+        "Put each change in `changes` using existing task IDs, or the exact title of a task created earlier in the same list: create (title, optional developer, optional blocked_by, optional duration_days), "
         "assign (task_id, developer), unassign (task_id), block (task_id, blocked_by), unblock (task_id, optional blocked_by), "
-        "set_status (task_id, status: todo, in_progress or done), rename (task_id, title), delete (task_id, only if explicitly asked). "
+        "set_status (task_id, status: todo, in_progress or done), "
+        "set_duration (task_id, duration_days: working days of work left, only when the message states an amount of time; "
+        "1 week is 5 days and 8 hours is 1 day; never guess an estimate), rename (task_id, title), delete (task_id, only if explicitly asked). "
         "If the message mentions work that matches no existing task, create one. "
         "Always give a create its developer when the message (or the messages it refers to) names who does it; "
         "when one person is given several pieces of work ('person 4 will do testing and the CI/CD pipeline'), "
@@ -1732,20 +2033,25 @@ def _ask_gemini(gemini, question, guild_id, messages, author, tasks):
         "show the ordered dependency path (for example T5 ← T4 ← T3) and the owner of each step, "
         "say which tasks are ready to start now, "
         "and point out the critical path and who is holding up the most work. "
-        "For 'what breaks if X slips' questions use that task's 'if this slips, it also delays' line and name the affected owners; "
+        "For 'what breaks if X slips' questions use that task's 'if this slips, it could also delay' line and name the affected owners; "
+        "these tasks could be delayed, but the graph doesn't say by how long. "
+        f"{TIMELINE_RULES}"
         "for 'who is the bottleneck' questions use the PageRank bottleneck tasks and people; "
         "mention independent workstreams when suggesting what can run in parallel. "
-        "Tell users they can say 'impact T3', 'bottlenecks' or 'explain T5' to see the graph query behind an answer. "
+        "Tell users they can say 'impact T3', 'critical path', 'bottlenecks' or 'explain T5' to see the graph query behind an answer. "
         "When tasks are created, or the user asks how tasks depend on each other, add any missing dependencies a "
         "typical software team would clearly agree with as block changes with inferred=true (e.g. Frontend depends on "
         "Auth and Backend, Testing depends on the features it tests, deployment/CI-CD release steps come after testing). "
         "Don't infer anything doubtful, never create loops, and never mark stated dependencies as inferred. "
-        "In the answer, briefly explain why each inferred dependency makes sense and say they can be removed "
-        "(e.g. 'T2 doesn't depend on T3'). Inferred dependencies already in the graph are marked [inferred].\n"
+        "The proposal labels inferred dependencies for the author. Inferred dependencies already in the graph are marked [inferred].\n"
         "When the user asks for a change, always put it in `changes` even if you think it's a bad idea; "
         "the system validates every change (missing tasks, dependency loops) and tells the user why one is rejected. "
-        "Every task change must have task_id set to an existing task ID (except create).\n"
-        "When you make changes, keep `answer` to a short acknowledgement and don't list the changes; they are appended for you.\n\n"
+        "Every task change except create needs a task_id: an existing ID, or the title of a task created earlier in the list.\n"
+        "If the context starts its tasks with PARTIAL LIST, never say a task doesn't exist because it isn't listed, "
+        "and never present a partial list as complete.\n"
+        "Never say a change was made: changes are only proposals. Don't list them; they are appended for you. "
+        "If the message also asks a question, use `answer` to answer it from the current graph, before any changes. "
+        "Otherwise leave `answer` empty when there are changes.\n\n"
         f"Task graph for this server:\n{context}\n\n"
         f"Relevant source-backed task changes:\n{change_context}\n\n"
         f"Related docs, commits, issues and teams:\n{knowledge_context}\n\n"
@@ -1798,6 +2104,10 @@ DIRECT_ASSIGN_RE = re.compile(
 )
 DIRECT_STATUS_RE = re.compile(
     r"^\s*(?:mark|set\s+status\s+of)\s+(?P<task>(?:[A-Za-z][A-Za-z0-9]*-\d+|T\d+)|[A-Za-z0-9_ -]+?)\s+(?:as\s+|to\s+)?(?P<status>todo|in\s+progress|in_progress|done|completed|finished)\s*[!.?]*\s*$",
+    re.IGNORECASE,
+)
+DIRECT_ESTIMATE_RE = re.compile(
+    r"^\s*estimate\s+(?P<task>.+?)\s+(?:(?:at|as|to)\s+)?(?P<days>\d+(?:\.\d+)?)\s+(?:working\s+)?days?\s*[!.]*\s*$",
     re.IGNORECASE,
 )
 DIRECT_LIST_TASKS_RE = re.compile(
@@ -1895,6 +2205,25 @@ def _direct_task_command_answer(question, guild_id, discord):
             log.exception("Direct task status update failed: %s", exc)
             return "Couldn't update status due to an internal error. Please try again."
 
+    match = DIRECT_ESTIMATE_RE.match(question)
+    if match:
+        task_ref = match.group("task").strip()
+        if _looks_compound(task_ref):
+            return None
+        task_id = _resolve_task(guild_id, task_ref)
+        if not task_id:
+            return None  # let Gemini interpret an unclear task reference
+        try:
+            days = task_graph.parse_duration(float(match.group("days")))
+        except ValueError as exc:
+            return f"Couldn't set that estimate: {exc}."
+        change = TaskChange(action="set_duration", task_id=task_id, duration_days=days)
+        try:
+            return f"- {_apply_change(guild_id, change, author, provenance)}"
+        except Exception as exc:
+            log.exception("Direct task estimate failed: %s", exc)
+            return "Couldn't set the estimate due to an internal error. Please try again."
+
     return None
 
 
@@ -1937,7 +2266,7 @@ def investigate(req: InvestigateRequest, request: Request):
     explain_answer = _explain_dependency_path(req.question, guild_id, tasks)
     if explain_answer is not None:
         return _format_investigate_response(explain_answer)
-    for command in (_impact_answer, _bottleneck_answer):
+    for command in (_impact_answer, _critical_path_answer, _bottleneck_answer):
         command_answer = command(req.question, guild_id)
         if command_answer is not None:
             return _format_investigate_response(command_answer)
@@ -1968,33 +2297,14 @@ def investigate(req: InvestigateRequest, request: Request):
                 return _format_investigate_response(
                     "This workspace is read-only, so I didn't make any changes. Ask a question about the current work instead."
                 )
-            applied, lines = [], []
-            provenance = _discord_provenance(discord, guild_id, req.question)
-            for index, change in enumerate(reply.changes):
-                if provenance is None:
-                    lines.append(
-                        "- Couldn't apply task changes: a valid Discord message, channel, and author are required "
-                        "so the change can be traced to its source."
-                    )
-                    break
-                try:
-                    applied.append(
-                        f"- {_apply_change(guild_id, change, author, provenance, index=index)}"
-                    )
-                    print(f"[{guild_id}] {author}: {change.model_dump(exclude_none=True)}")
-                except Exception as exc:
-                    print(f"[{guild_id}] rejected change {change.model_dump(exclude_none=True)!r}: {exc}")
-                    target = (" ".join(filter(None, [change.developer, change.team, change.github_login]))
-                              if change.action in ("join_team", "leave_team", "link_github")
-                              else " ".join(filter(None, [change.task_id, change.title])) or "task")
-                    lines.append(f"- Couldn't {change.action.replace('_', ' ')} {target}: invalid request or task not found.")
             answer = reply.answer.strip()
-            if applied and "?" in req.question:
-                try:
-                    answer = _answer_after_changes(gemini, req.question, guild_id, applied) or answer
-                except Exception as exc:
-                    print(f"Follow-up answer failed, keeping the first one: {exc}")
-            return _format_investigate_response("\n".join([answer] + applied + lines))
+            if not reply.changes:
+                return _format_investigate_response(answer)
+            provenance = _discord_provenance(discord, guild_id, req.question)
+            text, proposal = _propose(guild_id, reply.changes, author, provenance, proposals.COMMAND)
+            # Without a question the model's text could only claim the change was made, which isn't true yet
+            return _format_investigate_response(f"{answer}\n\n{text}" if answer and "?" in req.question else text,
+                                                proposal)
 
     if not tasks:
         return _format_investigate_response("This server has no tasks yet. Add them to `tasks.json` with this server's guild_id and run `ingest_tasks.py`.")

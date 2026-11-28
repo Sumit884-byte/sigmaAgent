@@ -41,6 +41,12 @@ In a server channel, try:
 
 The bot POSTs JSON with `question`, `query`, and Discord message metadata to `INVESTIGATION_API_URL`. Confirm the backend contract with the API owner and adjust `investigate()` in `bot.py` if their route or request schema differs.
 
+## Confirming changes
+
+When the language model suggests task changes, the bot lists them with **Confirm** and **Cancel** buttons. Nothing is saved until the author of the original message confirms. The API checks who clicked, and applies each proposal at most once. If an affected task has changed since, it rejects the whole proposal. Proposals from mentions expire after 15 minutes, and suggestions from other messages after 24 hours. The buttons still work after the bot restarts. Exact commands such as `assign T2 to Sam` apply right away.
+
+Set `LLM_EXTRACTION_ENABLED=true` for both the bot and the API to get suggestions from messages that don't mention the bot. It's off by default because it sends messages from the allowed channels to Gemini.
+
 ## Task change provenance
 
 For task changes, the bot also sends the original message content and Discord message timestamp. The API requires valid guild, channel, message, and author IDs before applying a change. Each applied create, assignment, dependency, status, rename, unassignment, unblock, or delete action is recorded as a `TaskChange` in the same graph query as the mutation. The record links to the triggering `DiscordMessage`, the speaking `DiscordAuthor`, and the affected task (and assigned developer or blocker when applicable). Repeated delivery of the same message and change is idempotent.
@@ -70,7 +76,7 @@ Request currently sent:
 }
 ```
 
-The bot understands a plain-text response or common JSON keys: `answer`, `summary`, `response`, `result`, `message`, or `analysis`. If your API uses another shape, add that key in `extract_answer()`.
+The bot understands a plain-text response or common JSON keys: `answer`, `summary`, `response`, `result`, `message`, or `analysis`. When changes are waiting for confirmation, `proposal` contains the proposal's `id`. If your API uses another shape, add that key in `extract_answer()`.
 
 ## GitHub repository questions
 

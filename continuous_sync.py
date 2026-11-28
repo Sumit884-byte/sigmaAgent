@@ -20,6 +20,7 @@ from typing import Any, Callable
 import httpx
 
 import knowledge
+import proposals
 from github_analysis import GitHubNotFound, GitHubUnavailable, is_safe_repo
 
 
@@ -365,6 +366,7 @@ def handle_discord_message_edit(
 ) -> dict[str, Any]:
     """Update a Discord message's content, re-extract evidence, and re-evaluate mentioned tasks."""
     edited_at = edited_at or _now()
+    proposals.withdraw_edited(graph, message_id, new_content)
     graph.query(
         "MATCH (m:DiscordMessage {id: $message_id}) "
         "SET m.content = $content, m.edited_at = $edited_at",
@@ -420,7 +422,8 @@ def handle_discord_message_delete(
     message_id: str,
     soft_delete: bool = True,
 ) -> dict[str, Any]:
-    """Soft delete or detach delete a Discord message and its evidence from the graph."""
+    """Soft delete or detach delete a Discord message, its evidence and its proposals from the graph."""
+    proposals.forget_message(graph, message_id)
     if soft_delete:
         graph.query(
             "MATCH (m:DiscordMessage {id: $message_id}) "
@@ -456,6 +459,7 @@ def prune_graph_garbage(
         "pruned_deleted_messages": 0,
         "pruned_orphan_evidence": 0,
         "pruned_expired_messages": 0,
+        "pruned_proposals": 0,
         "total_pruned": 0,
     }
 
@@ -524,6 +528,9 @@ def prune_graph_garbage(
         "WITH collect(e) AS xs FOREACH (x IN xs | DETACH DELETE x) RETURN size(xs)"
     )
     stats["pruned_orphan_evidence"] = res_oe.result_set[0][0] if res_oe.result_set else 0
+
+    # 7. Proposals past their deadline and the time kept for late clicks
+    stats["pruned_proposals"] = proposals.prune(graph)
 
     stats["total_pruned"] = sum(v for k, v in stats.items() if k != "total_pruned")
     return stats

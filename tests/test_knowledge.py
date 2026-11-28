@@ -1,5 +1,8 @@
 """Unit tests for knowledge.py and the knowledge commands in api.py (no database or network)."""
+import os
+import time
 import unittest
+import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -88,6 +91,23 @@ class ExpertiseTests(unittest.TestCase):
         self.assertEqual(len(ranked[0]["evidence"]), 1)
 
 
+    def test_answer_shows_exactly_the_queries_that_ran(self):
+        class RecordingEvidenceGraph(EvidenceGraph):
+            executed = []
+
+            def ro_query(self, query, params=None):
+                self.executed.append((query, params))
+                return super().ro_query(query, params)
+
+        graph = RecordingEvidenceGraph({"billing api": [[1, "Priya", "owns task", "T2: Billing API", "", 3]]})
+        with patch.object(api, "tenant_graph", return_value=graph):
+            answer = api._expertise_answer("who knows about the billing api?", "123456789012345678", {})
+        self.assertEqual([params["term"] for _, params in graph.executed], ["billing api", "billing", "api"])
+        self.assertEqual({query for query, _ in graph.executed}, {knowledge.EVIDENCE_QUERY})
+        self.assertIn(api._cypher_block(knowledge.EVIDENCE_QUERY, *(params for _, params in graph.executed)), answer)
+        self.assertIn(knowledge.SCORING_RULES, answer)
+
+
 class CommandPatternTests(unittest.TestCase):
     def test_expertise_questions(self):
         for question, topic in [
@@ -128,6 +148,31 @@ class CommandPatternTests(unittest.TestCase):
         self.assertNotIn("t.id", api.PEOPLE_CHANGE_AUDIT_CLAUSE)
         self.assertNotIn("[:AFFECTS]->(t)", api.PEOPLE_CHANGE_AUDIT_CLAUSE)
         self.assertIn("MERGE (event:TaskChange", api.PEOPLE_CHANGE_AUDIT_CLAUSE)
+
+
+@unittest.skipUnless(os.getenv("RUN_PROVENANCE_INTEGRATION") == "1", "opt-in FalkorDB index integration")
+class FalkorDbIndexIntegrationTests(unittest.TestCase):
+    def test_a_new_server_graph_opens_twice_and_can_be_searched(self):
+        db = falkordb.FalkorDB(
+            host=os.getenv("FALKORDB_HOST", "127.0.0.1"), port=int(os.getenv("FALKORDB_PORT", "6379")),
+            username=os.getenv("FALKORDB_USERNAME") or None, password=os.getenv("FALKORDB_PASSWORD") or None,
+        )
+        guild_id = "123456789012345678"
+        with patch.object(api, "db", db), patch.object(api, "GRAPH_PREFIX", f"SigmaIndexTest{uuid.uuid4().hex[:10]}_"):
+            for _ in range(2):  # the second time is like a restart, when every index already exists
+                with patch.object(api, "_tenant_graphs", {}):
+                    graph = api.tenant_graph(guild_id)
+            self.assertEqual(graph.name, f"{api.GRAPH_PREFIX}{guild_id}")  # not one left by another test
+            self.addCleanup(graph.delete)
+        graph.query("CREATE (:DocSection {heading: 'Billing', content: 'Refund rules', url: 'u', path: 'p'}), "
+                    "(:Commit {message: 'Fix invoices', url: 'u'}), (:Issue {number: 1, title: 'Checkout bug', url: 'u'})")
+        for label, word in (("DocSection", "billing"), ("DocSection", "refund"), ("Commit", "invoices"),
+                            ("Issue", "checkout")):
+            query = f"CALL db.idx.fulltext.queryNodes('{label}', $q) YIELD node RETURN count(node)"
+            deadline = time.monotonic() + 10  # indexes fill in the background
+            while not (found := graph.ro_query(query, {"q": word}).result_set[0][0]) and time.monotonic() < deadline:
+                time.sleep(0.1)
+            self.assertEqual(found, 1, (label, word))
 
 
 if __name__ == "__main__":

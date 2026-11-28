@@ -28,6 +28,7 @@ def answered_by_command(question):
         handlers = [
             lambda q: api._explain_dependency_path(q, GUILD, []),
             lambda q: api._impact_answer(q, GUILD),
+            lambda q: api._critical_path_answer(q, GUILD),
             lambda q: api._bottleneck_answer(q, GUILD),
             lambda q: api._expertise_answer(q, GUILD, {}),
             lambda q: api._teams_answer(q, GUILD),
@@ -57,10 +58,15 @@ class HelpTests(unittest.TestCase):
             self.assertIn(f"'{example}'", plain)
 
     def test_command_examples_reach_their_command(self):
-        for example in ["explain T5", "impact Backend", "bottlenecks", "who knows about billing?", "experts",
+        for example in ["explain T5", "impact Backend", "critical path", "bottlenecks", "who knows about billing?", "experts",
                         "teams", "sync github owner/repo"]:
             self.assertIn(example, EXAMPLES)
             self.assertTrue(answered_by_command(example), example)
+
+    def test_estimate_example_reaches_its_command(self):
+        self.assertIn("estimate T2 3 days", EXAMPLES)
+        match = api.DIRECT_ESTIMATE_RE.match("estimate T2 3 days")
+        self.assertEqual((match.group("task"), match.group("days")), ("T2", "3"))
 
     def test_github_examples_reach_the_github_router(self):
         for example in ["who are the contributors?", "what bugs are open?", "summarize issue #6"]:

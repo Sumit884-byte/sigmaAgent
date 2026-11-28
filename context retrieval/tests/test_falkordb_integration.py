@@ -13,7 +13,7 @@ import httpx
 from evidence import explicit_task_reference
 from graph_store import (
     connect_graph, import_messages, latest_message_id, retrieve_evidence,
-    save_sync_progress, sync_progress,
+    save_sync_progress, save_sync_watermark, sync_progress,
 )
 from models import DiscordMessage
 from api import app
@@ -218,6 +218,8 @@ class FalkorDbIntegrationTests(unittest.TestCase):
             content="Existing high-water message.",
             source_url=f"https://discord.com/channels/g/{channel_id}/{base_id}",
         )])
+        # Stored messages don't move the sync position (they may be live), so set it explicitly
+        save_sync_watermark(self.graph, channel_id, str(base_id))
 
         all_ids = list(range(base_id, base_id + 26))
 

@@ -18,6 +18,12 @@ GEMINI.md
 .aider*
 .github/copilot-instructions.md
 
+# Real messages and labels used for evaluation
+evaluation/private/
+
+# Database backups
+backups/
+
 # Local screenshots and credential images
 context retrieval/*.png
 token.png

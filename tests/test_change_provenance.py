@@ -63,8 +63,8 @@ class RecordingGraph:
             return QueryResult([])
         if "MATCH (t:Task {id: $id, guild_id: $g}) RETURN t.id" in query:
             return QueryResult([[params["id"]]] if any(row[0] == params["id"] for row in self.tasks) else [])
-        if "RETURN count(*)" in query and "BLOCKED_BY*1.." in query:
-            return QueryResult([[0]])
+        if query == api.DEPENDENCIES_QUERY:
+            return QueryResult([[*edge, False] for edge in self.dependencies])
         if "RETURN t.id\n" in query:
             return QueryResult([[row[0]] for row in self.tasks])
         if "MATCH (event:TaskChange {guild_id: $guild_id})" in query:
@@ -303,26 +303,24 @@ class ChangeProvenanceTests(unittest.TestCase):
         self.assertEqual(len(history_queries), 1)
 
     def test_dependency_report_contains_paths_without_global_audit_history(self):
-        # Rows as returned by TASK_OVERVIEW_QUERY: ..., upstream, downstream, blocker chains
         self.graph.report_rows = [
-            ["T1", "Frontend", "todo", ["Person 1"], [["T2", False], ["T3", False]],
-             ["T2", "T3", "T4", "T5"], [],
-             [["T1", "T3", "T4", "T5"], ["T1", "T2", "T4", "T5"], ["T1", "T2"], ["T1", "T3"]]],
-            ["T2", "Auth", "todo", ["Person 2"], [["T4", False]], ["T4", "T5"], ["T1"], [["T2", "T4", "T5"]]],
-            ["T3", "Backend", "todo", ["Person 3"], [["T4", False]], ["T4", "T5"], ["T1"], [["T3", "T4", "T5"]]],
-            ["T4", "API", "todo", ["Person 4"], [["T5", False]], ["T5"], ["T1", "T2", "T3"], [["T4", "T5"]]],
-            ["T5", "Database", "todo", ["Person 5"], [], [], ["T1", "T2", "T3", "T4"], []],
+            ["T1", "Frontend", "todo", ["Person 1"], None],
+            ["T2", "Auth", "todo", ["Person 2"], None],
+            ["T3", "Backend", "todo", ["Person 3"], None],
+            ["T4", "API", "todo", ["Person 4"], None],
+            ["T5", "Database", "todo", ["Person 5"], None],
         ]
+        self.graph.dependencies = [["T1", "T2"], ["T1", "T3"], ["T2", "T4"], ["T3", "T4"], ["T4", "T5"]]
         self.graph.queries.clear()
 
         report = api._dependency_report(self.discord["guild_id"])
 
         self.assertIn("dependency path: T1 (Person 1) ← T2 (Person 2) ← T4 (Person 4) ← T5 (Person 5)", report)
-        self.assertIn("if this slips, it also delays: T1 (Person 1), T2 (Person 2), T3 (Person 3), T4 (Person 4)",
+        self.assertIn("if this slips, it could also delay: T1 (Person 1), T2 (Person 2), T3 (Person 3), T4 (Person 4)",
                       report)
         # Only the read-only graph analysis queries run; no global audit history is fetched
         self.assertEqual([query for query, _ in self.graph.queries], [
-            api.TASK_OVERVIEW_QUERY, api.CRITICAL_PATH_QUERY, api.BOTTLENECK_QUERY, api.WORKSTREAMS_QUERY,
+            api.TASKS_QUERY, api.DEPENDENCIES_QUERY, api.PAGERANK_QUERY, api.WORKSTREAMS_QUERY,
         ])
         self.assertFalse(any("TaskChange" in query for query, _ in self.graph.queries))
 
@@ -336,6 +334,7 @@ class ChangeProvenanceTests(unittest.TestCase):
             api.TaskChange(action="block", task_id="T5", blocked_by="T6"),
             api.TaskChange(action="unblock", task_id="T5", blocked_by="T6"),
             api.TaskChange(action="set_status", task_id="T5", status="in_progress"),
+            api.TaskChange(action="set_duration", task_id="T5", duration_days=2.5),
             api.TaskChange(action="rename", task_id="T5", title="Renamed task"),
             api.TaskChange(action="delete", task_id="T5"),
         ]
@@ -366,7 +365,10 @@ class FalkorDbProvenanceIntegrationTests(unittest.TestCase):
         developer_name = f"Person 4 {uuid.uuid4().hex[:6]}"
         source_message_id = str(500000000000000000 + uuid.uuid4().int % 300000000000000000)
         actor_id = str(800000000000000000 + uuid.uuid4().int % 100000000000000000)
-        api.tenant_graph = lambda _guild_id: graph
+        # Restored afterwards, so later tests don't use this graph
+        tenant_graph = patch.object(api, "tenant_graph", return_value=graph)
+        tenant_graph.start()
+        self.addCleanup(tenant_graph.stop)
         use_test_investigation_key(self)
         client = TestClient(api.app, headers=AUTH_HEADERS)
         try:
@@ -395,7 +397,7 @@ class FalkorDbProvenanceIntegrationTests(unittest.TestCase):
                         "question": f"assign T5 to {developer_name}", "discord": discord,
                     })
                     self.assertEqual(applied.status_code, 200, applied.text)
-                    self.assertIn("Assignment recorded", applied.json()["answer"])
+                    self.assertIn("Assigned **T5**", applied.json()["answer"])
 
             linked = graph.query("""
                 MATCH (event:TaskChange {guild_id: $g, task_id: $task_id})-[:AFFECTS]->(task:Task)
@@ -438,6 +440,7 @@ class FalkorDbProvenanceIntegrationTests(unittest.TestCase):
                 api.TaskChange(action="block", task_id="T5", blocked_by="T6"),
                 api.TaskChange(action="unblock", task_id="T5", blocked_by="T6"),
                 api.TaskChange(action="set_status", task_id="T5", status="in_progress"),
+                api.TaskChange(action="set_duration", task_id="T5", duration_days=2.5),
                 api.TaskChange(action="rename", task_id="T5", title="Renamed Agent"),
                 api.TaskChange(action="delete", task_id="T6"),
                 api.TaskChange(action="create", title="New Provenanced Task"),
@@ -469,7 +472,8 @@ class FalkorDbProvenanceIntegrationTests(unittest.TestCase):
                 OPTIONAL MATCH (event)-[:TRIGGERED_BY]->(message:DiscordMessage)
                 RETURN count(event), count(actor), count(message)
             """, {"g": guild_id}).result_set[0]
-            self.assertEqual(source_link_counts, [8, 8, 8])
+            self.assertEqual(source_link_counts, [9, 9, 9])
+            self.assertEqual(graph.query("MATCH (t:Task {id: 'T5'}) RETURN t.duration_days").result_set, [[2.5]])
         finally:
             graph.query("MATCH (n) DETACH DELETE n")
 
@@ -485,7 +489,10 @@ class FalkorDbDependencyPathIntegrationTests(unittest.TestCase):
             password=os.getenv("FALKORDB_PASSWORD") or None,
         ).select_graph(graph_name)
         guild_id = "123456789012345678"
-        api.tenant_graph = lambda _guild_id: graph
+        # Restored afterwards, so later tests don't use this graph
+        tenant_graph = patch.object(api, "tenant_graph", return_value=graph)
+        tenant_graph.start()
+        self.addCleanup(tenant_graph.stop)
         use_test_investigation_key(self)
         client = TestClient(api.app, headers=AUTH_HEADERS)
         try:
@@ -527,6 +534,17 @@ class FalkorDbDependencyPathIntegrationTests(unittest.TestCase):
             self.assertIn("https://discord.com/channels/123456789012345678/234567890123456789/345678901234567890", answer)
             report = api._dependency_report(guild_id)
             self.assertIn("dependency path: T5 (Person 4) ← T4 (Person 2) ← T3 (Person 3)", report)
+            self.assertIn("There is no time estimate: 2 of 2", report)
+            self.assertIn("T4 Build API [Person 2] holds up 1", report)
+
+            graph.query("MATCH (t:Task) WHERE t.status <> 'done' SET t.duration_days = 2")
+            self.assertIn("Critical path (4 working days", api._critical_path_answer("critical path", guild_id))
+            self.assertIn("**T5: Build LLM Agent** (Person 4), directly", api._impact_answer("impact T4", guild_id))
+            with self.assertRaisesRegex(ValueError, "would be a loop"):
+                api._apply_change(
+                    guild_id, api.TaskChange(action="block", task_id="T4", blocked_by="T5"),
+                    "Sumit", api._discord_provenance(discord, guild_id, "T4 is blocked by T5"),
+                )
         finally:
             graph.query("MATCH (n) DETACH DELETE n")
 

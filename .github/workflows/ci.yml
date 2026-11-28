@@ -45,6 +45,40 @@ jobs:
         working-directory: context retrieval
         run: python -m unittest discover -s tests -v
 
+  falkordb:
+    name: Live FalkorDB tests
+    runs-on: ubuntu-latest
+    services:
+      falkordb:
+        image: falkordb/falkordb:latest
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      FALKORDB_HOST: 127.0.0.1
+      FALKORDB_PORT: "6379"
+      RUN_PROVENANCE_INTEGRATION: "1"
+      RUN_FALKORDB_INTEGRATION: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install dependencies
+        run: >
+          pip install -r requirements.txt
+          -r "context retrieval/requirements.txt"
+          -r discord-bot/requirements.txt
+      - run: python -m unittest discover -s tests -v
+      # Run these even if the tests above fail, so one failure can't hide another
+      - if: ${{ !cancelled() }}
+        working-directory: context retrieval
+        run: python -m unittest discover -s tests -v
+
   website:
     name: Website lint and build
     runs-on: ubuntu-latest
