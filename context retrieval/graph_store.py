@@ -78,7 +78,7 @@ def ensure_indexes(graph: Any) -> None:
             if (label, prop, "RANGE") not in indexed:
                 _create_index(graph, f"CREATE INDEX FOR (n:{label}) ON (n.{prop})")
     if ("DiscordMessage", "content", "FULLTEXT") not in indexed:
-        _create_index(graph, "CALL db.idx.fulltext.createNodeIndex('DiscordMessage', 'content')")
+        _create_index(graph, "CREATE FULLTEXT INDEX FOR (n:DiscordMessage) ON (n.content)")
 
 
 def _create_index(graph: Any, query: str) -> None:

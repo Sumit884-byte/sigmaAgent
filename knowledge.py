@@ -74,8 +74,9 @@ def ensure_indexes(graph: Any) -> None:
     for label, prop in INDEXES:
         _create_index(graph, f"CREATE INDEX FOR (n:{label}) ON (n.{prop})")
     for label, props in FULLTEXT_INDEXES.items():
-        args = ", ".join(f"'{prop}'" for prop in props)
-        _create_index(graph, f"CALL db.idx.fulltext.createNodeIndex('{label}', {args})")
+        # Newer FalkorDB versions reject db.idx.fulltext.createNodeIndex(label, property, ...)
+        fields = ", ".join(f"n.{prop}" for prop in props)
+        _create_index(graph, f"CREATE FULLTEXT INDEX FOR (n:{label}) ON ({fields})")
 
 
 def _create_index(graph: Any, query: str) -> None:
