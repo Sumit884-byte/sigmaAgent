@@ -1,0 +1,93 @@
+# The whole stack on one machine. See docs/DEPLOYMENT.md.
+# Each service gets only the secrets it needs, and only the API is published, on localhost.
+services:
+  falkordb:
+    # Set FALKORDB_IMAGE to a specific version for production
+    image: ${FALKORDB_IMAGE:-falkordb/falkordb:latest}
+    restart: unless-stopped
+    environment:
+      REDIS_ARGS: "--requirepass ${FALKORDB_PASSWORD:?Set FALKORDB_PASSWORD in .env} --appendonly yes"
+      REDISCLI_AUTH: ${FALKORDB_PASSWORD}
+      BROWSER: "0"
+    volumes:
+      - falkordb-data:/var/lib/falkordb/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  api:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      falkordb:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      FALKORDB_HOST: falkordb
+      FALKORDB_PORT: "6379"
+      FALKORDB_USERNAME: default
+      FALKORDB_PASSWORD: ${FALKORDB_PASSWORD}
+      FALKORDB_GRAPH_PREFIX: ${FALKORDB_GRAPH_PREFIX:-Sigma_}
+      DISCORD_GUILD_ID: ${DISCORD_GUILD_ID:-}
+      DISCORD_ALLOWED_CHANNEL_IDS: ${DISCORD_ALLOWED_CHANNEL_IDS:-}
+      DISCORD_DEVELOPER_MAP: ${DISCORD_DEVELOPER_MAP:-}
+      INVESTIGATION_API_KEY: ${INVESTIGATION_API_KEY:?Set INVESTIGATION_API_KEY in .env}
+      CONTEXT_API_URL: http://context:8001
+      CONTEXT_API_KEY: ${CONTEXT_API_KEY:?Set CONTEXT_API_KEY in .env}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-flash-latest}
+      LLM_EXTRACTION_ENABLED: ${LLM_EXTRACTION_ENABLED:-false}
+      GITHUB_REPO: ${GITHUB_REPO:-Sumit884-byte/sigmaAgent}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:-}
+      GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-}
+      GITHUB_DEVELOPER_MAP: ${GITHUB_DEVELOPER_MAP:-}
+      REPO_TO_GUILD_MAP: ${REPO_TO_GUILD_MAP:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  context:
+    build: ./context retrieval
+    restart: unless-stopped
+    depends_on:
+      falkordb:
+        condition: service_healthy
+    environment:
+      FALKORDB_HOST: falkordb
+      FALKORDB_PORT: "6379"
+      FALKORDB_USERNAME: default
+      FALKORDB_PASSWORD: ${FALKORDB_PASSWORD}
+      FALKORDB_GRAPH_PREFIX: ${FALKORDB_GRAPH_PREFIX:-Sigma_}
+      DISCORD_BOT_TOKEN: ${DISCORD_TOKEN}
+      DISCORD_ALLOWED_CHANNEL_IDS: ${DISCORD_ALLOWED_CHANNEL_IDS:-}
+      DISCORD_DEVELOPER_MAP: ${DISCORD_DEVELOPER_MAP:-}
+      CONTEXT_API_KEY: ${CONTEXT_API_KEY}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  bot:
+    build: ./discord-bot
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+      context:
+        condition: service_healthy
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?Set DISCORD_TOKEN in .env}
+      DISCORD_ALLOWED_CHANNEL_IDS: ${DISCORD_ALLOWED_CHANNEL_IDS:-}
+      INVESTIGATION_API_URL: http://api:8000/investigate
+      INVESTIGATION_API_KEY: ${INVESTIGATION_API_KEY}
+      API_TIMEOUT_SECONDS: ${API_TIMEOUT_SECONDS:-120}
+      LLM_EXTRACTION_ENABLED: ${LLM_EXTRACTION_ENABLED:-false}
+
+volumes:
+  falkordb-data:

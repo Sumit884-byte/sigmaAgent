@@ -4,6 +4,8 @@ import os
 from dotenv import load_dotenv
 from falkordb import FalkorDB
 
+from task_graph import parse_duration
+
 load_dotenv()
 
 # 1. Database Credentials
@@ -33,18 +35,25 @@ for task in tasks_data:
     task['guild_id'] = task.get('guild_id') or DEFAULT_GUILD_ID
     if not task['guild_id']:
         raise SystemExit(f"Task {task['task_id']} has no guild_id and DISCORD_GUILD_ID is not set")
+    # Optional: estimated working days left
+    if task.get('duration_days') is not None:
+        try:
+            task['duration_days'] = parse_duration(task['duration_days'])
+        except ValueError as exc:
+            raise SystemExit(f"Task {task['task_id']} has an invalid duration_days: {exc}")
 
 # 4. Ingest data into the graph (task IDs are unique per server, not globally)
 for task in tasks_data:
     # Create Task and Developer nodes, and ASSIGNED_TO relationship
     query = """
     MERGE (t:Task {id: $task_id, guild_id: $guild_id})
-    SET t.title = $title
+    SET t.title = $title, t.duration_days = coalesce($duration_days, t.duration_days)
     MERGE (d:Developer {name: $developer})
     MERGE (d)-[:ASSIGNED_TO]->(t)
     """
     server_graph(task['guild_id']).query(query, {'task_id': task['task_id'], 'guild_id': task['guild_id'],
-                        'title': task['title'], 'developer': task['developer']})
+                        'title': task['title'], 'developer': task['developer'],
+                        'duration_days': task.get('duration_days')})
 
 # 5. Create BLOCKED_BY relationships within the same server
 for task in tasks_data:

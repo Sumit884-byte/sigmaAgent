@@ -88,6 +88,23 @@ class ExpertiseTests(unittest.TestCase):
         self.assertEqual(len(ranked[0]["evidence"]), 1)
 
 
+    def test_answer_shows_exactly_the_queries_that_ran(self):
+        class RecordingEvidenceGraph(EvidenceGraph):
+            executed = []
+
+            def ro_query(self, query, params=None):
+                self.executed.append((query, params))
+                return super().ro_query(query, params)
+
+        graph = RecordingEvidenceGraph({"billing api": [[1, "Priya", "owns task", "T2: Billing API", "", 3]]})
+        with patch.object(api, "tenant_graph", return_value=graph):
+            answer = api._expertise_answer("who knows about the billing api?", "123456789012345678", {})
+        self.assertEqual([params["term"] for _, params in graph.executed], ["billing api", "billing", "api"])
+        self.assertEqual({query for query, _ in graph.executed}, {knowledge.EVIDENCE_QUERY})
+        self.assertIn(api._cypher_block(knowledge.EVIDENCE_QUERY, *(params for _, params in graph.executed)), answer)
+        self.assertIn(knowledge.SCORING_RULES, answer)
+
+
 class CommandPatternTests(unittest.TestCase):
     def test_expertise_questions(self):
         for question, topic in [

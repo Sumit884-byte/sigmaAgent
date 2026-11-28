@@ -447,15 +447,31 @@ RETURN id(coalesce(d, a)) AS pid, coalesce(d.name, a.discord_name) AS person, 's
 """.strip()
 
 
-def expertise(graph: Any, topic: str, *, exclude: list[str] | None = None, limit: int = 5) -> list[dict[str, Any]]:
-    """People ranked by evidence that they know about `topic`, each with their strongest evidence."""
+# Describes the weights in EVIDENCE_QUERY and how expertise() adds them up; keep all three in step
+SCORING_RULES = (
+    "finished task 4; unfinished task, team or assigned issue 3; opened issue or doc mention 2; "
+    "commit, changed file or chat message 1. "
+    f"Commits and changed files add at most {COMMIT_EVIDENCE_CAP} per person, and matches on only part of a "
+    "longer topic count half. These weights are set by hand, not measured."
+)
+
+
+def expertise(graph: Any, topic: str, *, exclude: list[str] | None = None, limit: int = 5,
+              runs: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """People ranked by evidence that they know about `topic`, each with their strongest evidence.
+
+    Pass a list as `runs` to collect the parameters of each EVIDENCE_QUERY execution.
+    """
     phrase = re.sub(r"^(?:the|a|an|our|my|this|that)\s+", "", " ".join(topic.casefold().split()))
     words = search_terms(phrase)
     terms = [phrase] + [word for word in words if word != phrase] if phrase else words
     seen, people = set(), {}
     exclude_names = [name.casefold() for name in (exclude or [])]
     for term in terms:
-        rows = graph.ro_query(EVIDENCE_QUERY, {"term": term, "exclude": exclude_names, "bots": BOT_LOGINS}).result_set
+        params = {"term": term, "exclude": exclude_names, "bots": BOT_LOGINS}
+        if runs is not None:
+            runs.append(params)
+        rows = graph.ro_query(EVIDENCE_QUERY, params).result_set
         for pid, person, kind, label, url, weight in rows:
             key = (pid, kind, label)
             if key in seen or not person:

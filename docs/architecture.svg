@@ -94,7 +94,7 @@
     <text x="96" y="356" fill="#8b949e" font-size="10" text-anchor="middle">PageRank</text>
 
     <rect x="140" y="342" width="98" height="20" rx="4" fill="#21262d" stroke="#30363d" stroke-width="1" />
-    <text x="189" y="356" fill="#8b949e" font-size="10" text-anchor="middle">BLOCKED_BY*</text>
+    <text x="189" y="356" fill="#8b949e" font-size="10" text-anchor="middle">BLOCKED_BY</text>
 
     <rect x="244" y="342" width="76" height="20" rx="4" fill="#21262d" stroke="#30363d" stroke-width="1" />
     <text x="282" y="356" fill="#8b949e" font-size="10" text-anchor="middle">Critical Path</text>

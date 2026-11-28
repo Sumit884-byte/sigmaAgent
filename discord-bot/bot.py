@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import tempfile
 from typing import Any
 
@@ -26,6 +27,10 @@ DISCORD_STREAM_URL = os.getenv(
     if INVESTIGATION_API_URL
     else "",
 )
+# The same backend address, without the /investigate route
+API_BASE_URL = (INVESTIGATION_API_URL or "").rstrip("/").removesuffix("/investigate")
+# Off unless enabled: sends every message in the allowed channels to the language model
+LLM_EXTRACTION_ENABLED = os.getenv("LLM_EXTRACTION_ENABLED", "").strip().lower() in ("true", "1", "yes")
 
 if not DISCORD_TOKEN:
     raise RuntimeError("Missing DISCORD_TOKEN in your .env file.")
@@ -38,7 +43,8 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.members = False
 
-client = discord.Client(intents=intents)
+# Replies repeat names, titles and message text, which must never ping anyone
+client = discord.Client(intents=intents, allowed_mentions=discord.AllowedMentions.none())
 
 _background_tasks: set[asyncio.Task] = set()
 
@@ -71,7 +77,85 @@ def extract_answer(data: Any) -> str:
     return str(data)
 
 
-async def investigate(question: str, message: discord.Message) -> str:
+def api_headers() -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if INVESTIGATION_API_KEY:
+        headers["Authorization"] = f"Bearer {INVESTIGATION_API_KEY}"
+    return headers
+
+
+class ProposalButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"sigma:(?P<decision>confirm|cancel):(?P<proposal_id>[0-9a-f]{32})",
+):
+    """Confirm or Cancel. The proposal ID is in the button itself, so it still works after a restart."""
+
+    def __init__(self, decision: str, proposal_id: str):
+        confirm = decision == "confirm"
+        super().__init__(discord.ui.Button(
+            label="Confirm" if confirm else "Cancel",
+            style=discord.ButtonStyle.success if confirm else discord.ButtonStyle.secondary,
+            custom_id=f"sigma:{decision}:{proposal_id}",
+        ))
+        self.decision = decision
+        self.proposal_id = proposal_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):
+        return cls(match["decision"], match["proposal_id"])
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        # Discord drops interactions that aren't acknowledged within 3 seconds
+        await interaction.response.defer()
+        if interaction.guild_id is None:
+            return
+        try:
+            async with httpx.AsyncClient(timeout=API_TIMEOUT_SECONDS) as http:
+                response = await http.post(
+                    f"{API_BASE_URL}/proposals/{self.proposal_id}/decision",
+                    json={
+                        "guild_id": str(interaction.guild_id),
+                        # From Discord, not from the button, so it can't be forged; the backend checks it
+                        "actor_id": str(interaction.user.id),
+                        "approve": self.decision == "confirm",
+                    },
+                    headers=api_headers(),
+                )
+                response.raise_for_status()
+                result = response.json()
+            status, answer = result["status"], str(result["answer"])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            log.exception("Could not record the decision on proposal %s", self.proposal_id)
+            # The request may have arrived even though the reply didn't. Trying again can't apply it twice.
+            await interaction.followup.send(
+                "I couldn't tell whether that worked. Press the button again to check; "
+                "the changes can't be applied twice.", ephemeral=True)
+            return
+        if status in ("forbidden", "applying"):
+            await interaction.followup.send(answer, ephemeral=True)
+            return
+        # Post the outcome first: if removing the buttons fails, a later click only repeats the outcome
+        for chunk in split_message(answer):
+            await interaction.followup.send(chunk)
+        await interaction.edit_original_response(view=None)
+
+
+client.add_dynamic_items(ProposalButton)
+
+
+def proposal_view(proposal: Any) -> discord.ui.View | None:
+    """Confirm and Cancel buttons for the API's `proposal`, if there is a valid one."""
+    proposal_id = proposal.get("id") if isinstance(proposal, dict) else None
+    if not isinstance(proposal_id, str) or not re.fullmatch(r"[0-9a-f]{32}", proposal_id):
+        return None
+    view = discord.ui.View(timeout=None)
+    view.add_item(ProposalButton("confirm", proposal_id))
+    view.add_item(ProposalButton("cancel", proposal_id))
+    return view
+
+
+async def investigate(question: str, message: discord.Message) -> tuple[str, Any]:
+    """The answer, and any proposed changes waiting for confirmation."""
     payload = {
         "question": question,
         "query": question,
@@ -88,22 +172,18 @@ async def investigate(question: str, message: discord.Message) -> str:
             "bot_name": client.user.name if client.user else None,
         },
     }
-    headers = {"Content-Type": "application/json"}
-    if INVESTIGATION_API_KEY:
-        headers["Authorization"] = f"Bearer {INVESTIGATION_API_KEY}"
-
     async with httpx.AsyncClient(timeout=API_TIMEOUT_SECONDS) as http:
         response = await http.post(
             INVESTIGATION_API_URL,
             json=payload,
-            headers=headers,
+            headers=api_headers(),
         )
         response.raise_for_status()
         try:
             data = response.json()
         except ValueError:
-            return response.text.strip() or "The investigation API returned an empty response."
-        return extract_answer(data)
+            return response.text.strip() or "The investigation API returned an empty response.", None
+        return extract_answer(data), data.get("proposal") if isinstance(data, dict) else None
 
 
 def is_channel_allowed(channel_id: str | int | None) -> bool:
@@ -119,13 +199,13 @@ def is_channel_allowed(channel_id: str | int | None) -> bool:
     return str(channel_id).strip() in allowed
 
 
-async def stream_message_to_graph(message: discord.Message) -> None:
-    """Asynchronously stream a Discord message to the company brain graph in real time."""
+async def stream_message_to_graph(message: discord.Message) -> bool:
+    """Stream a Discord message to the company brain graph in real time. True once it is stored."""
     if not DISCORD_STREAM_URL or message.author.bot or message.guild is None:
-        return
+        return False
     if not is_channel_allowed(message.channel.id):
         log.debug("Channel %s is not allowlisted; skipping real-time message streaming.", message.channel.id)
-        return
+        return False
     payload = {
         "guild_id": str(message.guild.id) if message.guild else None,
         "guild_name": message.guild.name if message.guild else "",
@@ -138,9 +218,7 @@ async def stream_message_to_graph(message: discord.Message) -> None:
         "timestamp": message.created_at.isoformat(),
         "source_url": message.jump_url,
     }
-    headers = {"Content-Type": "application/json"}
-    if INVESTIGATION_API_KEY:
-        headers["Authorization"] = f"Bearer {INVESTIGATION_API_KEY}"
+    headers = api_headers()
     try:
         async with httpx.AsyncClient(timeout=5.0) as http:
             resp = await http.post(DISCORD_STREAM_URL, json=payload, headers=headers)
@@ -149,8 +227,35 @@ async def stream_message_to_graph(message: discord.Message) -> None:
                     "Real-time stream rejected for message %s: HTTP %s %s",
                     message.id, resp.status_code, resp.text[:200],
                 )
+            return resp.status_code < 400
     except Exception as exc:
         log.warning("Real-time stream failed for message %s: %s", message.id, exc)
+        return False
+
+
+async def suggest_changes(message: discord.Message) -> None:
+    """Offer any task updates found in a stored message to its author. Problems stay in the log."""
+    try:
+        async with httpx.AsyncClient(timeout=API_TIMEOUT_SECONDS) as http:
+            response = await http.post(
+                f"{API_BASE_URL}/discord/suggest-changes",
+                json={"guild_id": str(message.guild.id), "message_id": str(message.id)},
+                headers=api_headers(),
+            )
+            response.raise_for_status()
+            data = response.json()
+        view = proposal_view(data.get("proposal"))
+        if view is not None:
+            await send_long_message(message.channel, str(data["answer"]), view=view, reference=message)
+    except Exception as exc:
+        log.warning("Could not suggest changes for message %s: %s", message.id, exc)
+
+
+async def process_message(message: discord.Message, *, addressed_to_bot: bool) -> None:
+    """Store a message, then look for updates in it unless it is already being answered."""
+    stored = await stream_message_to_graph(message)
+    if stored and LLM_EXTRACTION_ENABLED and not addressed_to_bot:
+        await suggest_changes(message)
 
 
 async def stream_message_edit_to_graph(message_id: str, content: str, guild_id: str | None = None) -> None:
@@ -159,9 +264,7 @@ async def stream_message_edit_to_graph(message_id: str, content: str, guild_id: 
         return
     edit_url = f"{DISCORD_STREAM_URL.rstrip('/')}/{message_id}"
     payload = {"content": content, "guild_id": guild_id}
-    headers = {"Content-Type": "application/json"}
-    if INVESTIGATION_API_KEY:
-        headers["Authorization"] = f"Bearer {INVESTIGATION_API_KEY}"
+    headers = api_headers()
     try:
         async with httpx.AsyncClient(timeout=5.0) as http:
             resp = await http.put(edit_url, json=payload, headers=headers)
@@ -179,9 +282,7 @@ async def stream_message_delete_to_graph(message_id: str, guild_id: str | None =
     if not DISCORD_STREAM_URL:
         return
     delete_url = f"{DISCORD_STREAM_URL.rstrip('/')}/{message_id}"
-    headers = {"Content-Type": "application/json"}
-    if INVESTIGATION_API_KEY:
-        headers["Authorization"] = f"Bearer {INVESTIGATION_API_KEY}"
+    headers = api_headers()
     try:
         async with httpx.AsyncClient(timeout=5.0) as http:
             resp = await http.delete(delete_url, params={"guild_id": guild_id} if guild_id else None, headers=headers)
@@ -215,11 +316,22 @@ def split_message(text: str, limit: int = 1900) -> list[str]:
     return [chunk for chunk in chunks if chunk.strip()]
 
 
-async def send_long_message(channel: discord.abc.Messageable, text: str) -> None:
-    # Discord messages have a 2,000-character limit.
+async def send_long_message(
+    channel: discord.abc.Messageable,
+    text: str,
+    view: discord.ui.View | None = None,
+    reference: discord.Message | None = None,
+) -> None:
+    # Discord messages have a 2,000-character limit. Buttons go last, below everything they confirm.
     text = text.strip() or "The investigation API returned no answer."
-    for chunk in split_message(text):
-        await channel.send(chunk)
+    chunks = split_message(text)
+    for position, chunk in enumerate(chunks):
+        options: dict[str, Any] = {}
+        if reference is not None and position == 0:
+            options["reference"] = reference.to_reference(fail_if_not_exists=False)
+        if view is not None and position == len(chunks) - 1:
+            options["view"] = view
+        await channel.send(chunk, **options)
 
 
 @client.event
@@ -232,15 +344,16 @@ async def on_message(message: discord.Message):
     if message.author.bot:
         return
 
-    # Real-time message streaming: keep the company brain graph continuously current
-    run_in_background(stream_message_to_graph(message))
-
     # Only respond when mentioned; avoids replying to every channel message.
     # Discord's autocomplete offers both the bot user and its same-named managed role,
     # so a mention of the bot's role counts too.
     bot_role = message.guild.self_role if message.guild else None
     mentioned_role = bot_role is not None and bot_role in message.role_mentions
-    if client.user not in message.mentions and not mentioned_role:
+    addressed_to_bot = client.user in message.mentions or mentioned_role
+
+    # Real-time message streaming: keep the company brain graph continuously current
+    run_in_background(process_message(message, addressed_to_bot=addressed_to_bot))
+    if not addressed_to_bot:
         return
 
     question = message.content
@@ -258,8 +371,8 @@ async def on_message(message: discord.Message):
 
     try:
         async with message.channel.typing():
-            answer = await investigate(question, message)
-        await send_long_message(message.channel, f"**SigmaAgent investigation**\n{answer}")
+            answer, proposal = await investigate(question, message)
+        await send_long_message(message.channel, f"**SigmaAgent investigation**\n{answer}", proposal_view(proposal))
     except discord.Forbidden:
         log.warning("Missing permission to type or reply in channel %s", message.channel.id)
     except httpx.HTTPStatusError as exc:
@@ -334,5 +447,6 @@ def _acquire_single_instance_lock() -> None:
     os.write(lock, str(os.getpid()).encode())
 
 
-_acquire_single_instance_lock()
-client.run(DISCORD_TOKEN)
+if __name__ == "__main__":
+    _acquire_single_instance_lock()
+    client.run(DISCORD_TOKEN)
